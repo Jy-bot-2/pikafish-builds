@@ -1,0 +1,40 @@
+name: probe-net
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Clone both trees
+        run: |
+          git clone --depth=1 --branch master https://github.com/Jy-bot-2/Pikafish.git fork
+          git clone --depth=1 --branch master https://github.com/official-pikafish/Pikafish.git up
+          echo "fork head: $(git -C fork rev-parse --short HEAD)  up head: $(git -C up rev-parse --short HEAD)"
+      - name: Build both
+        run: |
+          make -C fork/src -j"$(nproc)" build ARCH=x86-64-sse41-popcnt COMP=gcc > /tmp/b-fork.log 2>&1 || { tail -20 /tmp/b-fork.log; exit 1; }
+          make -C up/src   -j"$(nproc)" build ARCH=x86-64-sse41-popcnt COMP=gcc > /tmp/b-up.log 2>&1   || { tail -20 /tmp/b-up.log; exit 1; }
+          echo built
+      - name: Inspect nets
+        run: |
+          for d in fork up; do
+            echo "== $d =="
+            ls -l $d/src/pikafish.nnue
+            sha256sum $d/src/pikafish.nnue
+            file $d/src/pikafish.nnue
+          done
+      - name: Bench fork engine
+        run: |
+          cd fork/src
+          ./pikafish bench 16 1 13 2>&1 | tail -6 || true
+      - name: Bench upstream engine
+        run: |
+          cd up/src
+          ./pikafish bench 16 1 13 2>&1 | tail -6 || true
+      - name: Bench upstream engine with absolute EvalFile
+        run: |
+          cd up/src
+          printf 'setoption name EvalFile value %s/pikafish.nnue\nbench 16 1 13\nquit\n' "$PWD" | ./pikafish 2>&1 | tail -6 || true
