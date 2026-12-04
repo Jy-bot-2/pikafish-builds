@@ -1,0 +1,143 @@
+# Builds Pikafish from Jy-bot-2/Pikafish and publishes runnable tarballs.
+# This repo holds only the pipeline; the engine source stays in the fork.
+name: build-pikafish
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 3 * * 1'          # weekly rebuild against source master
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Pikafish branch or tag to build'
+        default: 'master'
+      pgo:
+        description: 'Also run a PGO build (~25 min)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  SOURCE_REPO: Jy-bot-2/Pikafish
+  SOURCE_REF: ${{ inputs.source_ref || 'master' }}
+
+jobs:
+  build:
+    name: ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86-64-sse41-popcnt, cpu_flag: sse4_1 }
+          - { arch: x86-64-avx2,         cpu_flag: avx2 }
+          - { arch: x86-64-bmi2,         cpu_flag: bmi2 }
+          - { arch: x86-64-avx512icl,    cpu_flag: avx512f }
+    steps:
+      - name: Fetch source
+        run: |
+          git clone --depth=1 --branch "${SOURCE_REF}" \
+            "https://github.com/${SOURCE_REPO}.git" src-repo
+          git -C src-repo log -1 --format='%h %s (%ci)'
+          grep -qm1 "${{ matrix.cpu_flag }}" /proc/cpuinfo \
+            && echo "CPU supports ${{ matrix.cpu_flag }}; bench will run" \
+            || echo "::warning::CPU lacks ${{ matrix.cpu_flag }}; build-only"
+
+      - name: Build
+        run: make -C src-repo/src -j"$(nproc)" build ARCH=${{ matrix.arch }} COMP=gcc
+
+      - name: Smoke test
+        run: |
+          cd src-repo/src
+          if ! grep -qm1 "${{ matrix.cpu_flag }}" /proc/cpuinfo; then
+            echo "::warning::skipping run: ${{ matrix.cpu_flag }} not present on this runner"
+            exit 0
+          fi
+          printf 'uci\nisready\nquit\n' | ./pikafish | tee /tmp/uci.log
+          grep -q '^id name Pikafish' /tmp/uci.log
+          ./pikafish bench 16 1 13 2>&1 | tee /tmp/bench.log
+          grep -q 'Nodes searched' /tmp/bench.log
+          echo "bench signature: $(grep -oE 'Nodes searched[^:]*: *[0-9]+' /tmp/bench.log | grep -oE '[0-9]+$')"
+
+      - name: Package
+        run: |
+          SRC_SHA=$(git -C src-repo rev-parse --short HEAD)
+          OUT="pikafish-${{ matrix.arch }}-${SRC_SHA}"
+          mkdir -p "dist/${OUT}"
+          install -m 755 src-repo/src/pikafish "dist/${OUT}/pikafish"
+          cp src-repo/src/pikafish.nnue src-repo/Copying.txt src-repo/AUTHORS src-repo/README.md "dist/${OUT}/"
+          printf 'repo=%s\nref=%s\ncommit=%s\narch=%s\n' \
+            "${SOURCE_REPO}" "${SOURCE_REF}" "$(git -C src-repo rev-parse HEAD)" "${{ matrix.arch }}" \
+            > "dist/${OUT}/SOURCE.txt"
+          strip "dist/${OUT}/pikafish" 2>/dev/null || true
+          tar -C dist -czf "${OUT}.tar.gz" "${OUT}"
+          sha256sum "${OUT}.tar.gz" > "${OUT}.tar.gz.sha256"
+          ls -lh "${OUT}.tar.gz"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pikafish-${{ matrix.arch }}
+          path: |
+            pikafish-*.tar.gz
+            pikafish-*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  pgo:
+    name: pgo / x86-64-avx2
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pgo)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Fetch source
+        run: git clone --depth=1 --branch "${SOURCE_REF}" "https://github.com/${SOURCE_REPO}.git" src-repo
+      - name: profile-build
+        run: make -C src-repo/src -j"$(nproc)" profile-build ARCH=x86-64-avx2 COMP=gcc
+      - name: Bench
+        run: |
+          cd src-repo/src
+          ./pikafish bench 16 1 13 2>&1 | tee /tmp/bench-pgo.log | tail -3
+          grep -q 'Nodes searched' /tmp/bench-pgo.log
+      - name: Package PGO
+        run: |
+          SRC_SHA=$(git -C src-repo rev-parse --short HEAD)
+          OUT="pikafish-x86-64-avx2-pgo-${SRC_SHA}"
+          mkdir -p "dist/${OUT}"
+          install -m 755 src-repo/src/pikafish "dist/${OUT}/pikafish"
+          cp src-repo/src/pikafish.nnue src-repo/Copying.txt src-repo/AUTHORS src-repo/README.md "dist/${OUT}/"
+          strip "dist/${OUT}/pikafish" 2>/dev/null || true
+          tar -C dist -czf "${OUT}.tar.gz" "${OUT}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pikafish-pgo-avx2
+          path: pikafish-*.tar.gz
+          retention-days: 30
+
+  release:
+    name: release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Attach assets
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.sha256
+          generate_release_notes: true
+          fail_on_unmatched_files: true
