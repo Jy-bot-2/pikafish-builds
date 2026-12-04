@@ -1,5 +1,8 @@
-# Builds Pikafish from Jy-bot-2/Pikafish and publishes runnable tarballs.
-# This repo holds only the pipeline; the engine source stays in the fork.
+# Builds Pikafish from official-pikafish/Pikafish and publishes runnable tarballs.
+# This repo holds only the pipeline; the engine source stays upstream.
+# NOTE: the NNUE net at master-net is a rolling release. The engine must be
+# recent enough to load it -- a stale fork fails with
+# "Network evaluation parameters compatible with the engine must be available." 
 name: build-pikafish
 
 on:
@@ -9,8 +12,11 @@ on:
     - cron: '0 3 * * 1'          # weekly rebuild against source master
   workflow_dispatch:
     inputs:
+      source_repo:
+        description: 'Source repository (upstream is always net-compatible; a stale fork is not)'
+        default: 'official-pikafish/Pikafish'
       source_ref:
-        description: 'Pikafish branch or tag to build'
+        description: 'Branch or tag to build'
         default: 'master'
       pgo:
         description: 'Also run a PGO build (~25 min)'
@@ -25,7 +31,7 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
-  SOURCE_REPO: Jy-bot-2/Pikafish
+  SOURCE_REPO: ${{ inputs.source_repo || 'official-pikafish/Pikafish' }}
   SOURCE_REF: ${{ inputs.source_ref || 'master' }}
 
 jobs:
